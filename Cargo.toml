@@ -1,0 +1,24 @@
+[package]
+name = "patina-pitstop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "What on this Mac is out of date? Homebrew, the updates macOS has found and every app's version, without reaching the network"
+license = "MIT"
+keywords = ["macos", "updates", "homebrew", "inventory", "outdated"]
+categories = ["command-line-utilities", "os::macos-apis"]
+repository = "https://github.com/7ucardie/Pitstop"
+# Not on crates.io yet: the name there cannot be taken back, so it waits for the first release.
+publish = false
+
+# The crate is patina-pitstop, as the suite's others are; the library and the program keep their names.
+[lib]
+name = "pitstop"
+
+[[bin]]
+name = "pitstop-cli"
+path = "src/bin/pitstop-cli.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
