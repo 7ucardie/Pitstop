@@ -161,3 +161,99 @@ fn the_table_puts_what_is_outdated_first() {
     assert_eq!(json[0]["state"], "not_checked");
     assert_eq!(json[1]["newest"], "27.3");
 }
+
+/// Folder names as nvm, fnm, pyenv, uv and Homebrew made them on a GitHub runner, macOS 26.7.3,
+/// 22 December 2026.
+#[test]
+fn runtimes_by_the_folder_their_installer_made() {
+    use Installer::*;
+    let seen = |by, folder| runtime(by, folder).map(|r| (r.name, r.installed));
+    let is = |name: &str, version: &str| Some((name.to_string(), version.to_string()));
+    assert_eq!(seen(Nvm, "v26.15.0"), is("Node.js", "26.15.0"));
+    assert_eq!(seen(Fnm, "v24.24.0"), is("Node.js", "24.24.0"));
+    assert_eq!(seen(Pyenv, "3.13.18"), is("Python", "3.13.18"));
+    assert_eq!(
+        seen(Uv, "cpython-3.12.1-macos-aarch64-none"),
+        is("Python", "3.12.1")
+    );
+    assert_eq!(seen(Homebrew, "node@24/24.24.0"), is("Node.js", "24.24.0"));
+    assert_eq!(seen(Homebrew, "python@3.15/3.15.3"), is("Python", "3.15.3"));
+    // Not seen, from Homebrew's documentation: a rebuild of the same version.
+    assert_eq!(seen(Homebrew, "node/26.15.1_1"), is("Node.js", "26.15.1"));
+    // uv's link to a version, its own files, a pyenv environment, another formula.
+    assert_eq!(seen(Uv, "cpython-3.12-macos-aarch64-none"), None);
+    assert_eq!(seen(Uv, ".lock"), None);
+    assert_eq!(seen(Pyenv, "my-project"), None);
+    assert_eq!(seen(Homebrew, "node-build/5.4.0"), None);
+    assert_eq!(runtime(Nvm, "v26.15.0").unwrap().state, State::NotChecked);
+}
+
+#[test]
+fn advisories_hold_only_the_versions_they_name() {
+    let json = r#"[
+      {"id": "CVE-2026-143945", "affected": [
+        {"package": {"name": "node"}, "ranges": [{"type": "SEMVER", "events": [{"introduced": "26.0.0"}, {"fixed": "26.15.1"}]}]},
+        {"package": {"name": "node", "ecosystem": "npm"}, "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}]}]}]},
+      {"id": "EX-2", "affected": [{"package": {"name": "CPython"}, "ranges": [
+        {"type": "GIT", "events": [{"introduced": "0"}]},
+        {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"last_affected": "3.12.1"}, {"introduced": "3.13.0"}, {"fixed": "3.13.2"}]}]}]}
+    ]"#;
+    let known = advisories(json).unwrap();
+    // The npm package called node is a library, not Node.js.
+    assert_eq!((known.about.len(), known.skipped), (2, 1));
+    let mut rows: Vec<Row> = [
+        (Installer::Nvm, "v26.15.0"),
+        (Installer::Nvm, "v26.15.1"),
+        (Installer::Nvm, "v24.24.0"),
+        (Installer::Pyenv, "3.12.1"),
+        (Installer::Pyenv, "3.12.2"),
+        (Installer::Pyenv, "3.13.1"),
+        (Installer::Pyenv, "3.13.2"),
+    ]
+    .into_iter()
+    .map(|(by, folder)| runtime(by, folder).unwrap())
+    .collect();
+    rows.push(
+        app(
+            r#"{"CFBundleName":"Firefox","CFBundleShortVersionString":"162.0"}"#,
+            false,
+        )
+        .unwrap(),
+    );
+    assert_eq!(match_advisories(&mut rows, &known.about), 7);
+    let hits: Vec<(&str, &str)> = rows
+        .iter()
+        .flat_map(|r| {
+            r.advisories
+                .iter()
+                .map(|a| (r.installed.as_str(), a.as_str()))
+        })
+        .collect();
+    assert_eq!(
+        hits,
+        [
+            ("26.15.0", "CVE-2026-143945"),
+            ("3.12.1", "EX-2"),
+            ("3.13.1", "EX-2")
+        ]
+    );
+    let text = table(&rows);
+    assert!(
+        text.lines()
+            .next()
+            .unwrap()
+            .contains("in range of CVE-2026-143945")
+    );
+    // One record, OSV's API answer, and what is neither.
+    let one = r#"{"id":"X","affected":[{"package":{"name":"node"},"ranges":[{"events":[{"introduced":"0"}]}]}]}"#;
+    assert_eq!(advisories(one).unwrap().about.len(), 1);
+    assert_eq!(
+        advisories(&format!(r#"{{"vulns":[{one}]}}"#))
+            .unwrap()
+            .about
+            .len(),
+        1
+    );
+    assert!(advisories(r#"{"cve":"X"}"#).is_err());
+    assert!(advisories("nothing").is_err());
+}

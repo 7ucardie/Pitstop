@@ -17,7 +17,7 @@ pub enum State {
 
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Row {
-    /// "system", "formula", "cask" or "app".
+    /// "system", "formula", "cask", "app" or "runtime".
     pub kind: &'static str,
     pub name: String,
     pub installed: String,
@@ -27,6 +27,8 @@ pub struct Row {
     pub source: String,
     /// The command or place that updates it. Pitstop runs none of them.
     pub update: Option<String>,
+    /// The ids of the advisories the user gave whose version range holds this version.
+    pub advisories: Vec<String>,
 }
 
 /// `brew outdated --json=v2`: `{"formulae":[{"name","installed_versions":[…],"current_version"}],
@@ -59,6 +61,7 @@ pub fn brew_outdated(json: &str) -> Option<Vec<Row>> {
                 newest: Some(newest.to_string()),
                 state: State::Outdated,
                 source: "Homebrew's index on this Mac".to_string(),
+                advisories: Vec::new(),
             });
         }
     }
@@ -108,6 +111,7 @@ pub fn system(installed: &str, recommended: &[(String, String)]) -> Vec<Row> {
             newest: None,
             state: State::Current,
             source: "macOS's last own search for updates".to_string(),
+            advisories: Vec::new(),
             update: None,
         }];
     }
@@ -125,6 +129,7 @@ pub fn system(installed: &str, recommended: &[(String, String)]) -> Vec<Row> {
             newest: Some(version.clone()),
             state: State::Outdated,
             source: "macOS's last own search for updates".to_string(),
+            advisories: Vec::new(),
             update: place.clone(),
         })
         .collect()
@@ -166,6 +171,7 @@ pub fn app(info_json: &str, receipt: bool) -> Option<Row> {
         state: State::NotChecked,
         source,
         update,
+        advisories: Vec::new(),
     })
 }
 
@@ -177,6 +183,202 @@ fn host(url: &str) -> Option<String> {
     let host = rest.split(['/', '?', '#']).next()?;
     let plain = |c: char| c.is_ascii_alphanumeric() || ".-:".contains(c);
     (!host.is_empty() && host.chars().all(plain)).then(|| host.to_string())
+}
+
+/// Who installs language runtimes side by side, and how it names a version's folder.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Installer {
+    /// `~/.nvm/versions/node/v26.15.0`
+    Nvm,
+    /// `~/.local/share/fnm/node-versions/v24.24.0`
+    Fnm,
+    /// `~/.pyenv/versions/3.13.18`
+    Pyenv,
+    /// `~/.local/share/uv/python/cpython-3.12.1-macos-aarch64-none`
+    Uv,
+    /// `/opt/homebrew/Cellar/node@24/24.24.0`, given as `node@24/24.24.0`
+    Homebrew,
+}
+
+/// A runtime from the name of its version's folder. None for a folder that is no whole version:
+/// uv's `cpython-3.12-…` is a link to one, and pyenv also holds environments and other Pythons.
+pub fn runtime(by: Installer, folder: &str) -> Option<Row> {
+    let (name, version, who) = match by {
+        Installer::Nvm => ("Node.js", folder.strip_prefix('v')?, "nvm"),
+        Installer::Fnm => ("Node.js", folder.strip_prefix('v')?, "fnm"),
+        Installer::Pyenv => ("Python", folder, "pyenv"),
+        Installer::Uv => {
+            let rest = folder.strip_prefix("cpython-")?;
+            ("Python", rest.split('-').next()?, "uv")
+        }
+        Installer::Homebrew => {
+            let (formula, version) = folder.split_once('/')?;
+            let name = match formula.split('@').next()? {
+                "node" => "Node.js",
+                "python" => "Python",
+                _ => return None,
+            };
+            // Homebrew's own rebuilds of a version end in _1, _2.
+            (name, version.split('_').next()?, "Homebrew")
+        }
+    };
+    let whole = version.split('.').count() == 3
+        && version
+            .split('.')
+            .all(|part| part.starts_with(|c: char| c.is_ascii_digit()));
+    whole.then(|| Row {
+        kind: "runtime",
+        name: name.to_string(),
+        installed: version.to_string(),
+        newest: None,
+        state: State::NotChecked,
+        source: format!("nobody was asked; installed by {who}"),
+        update: None,
+        advisories: Vec::new(),
+    })
+}
+
+/// One stretch of versions an advisory is about.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Range {
+    introduced: String,
+    /// The first version without the problem.
+    fixed: Option<String>,
+    /// The last version with it, when no fixed one is named.
+    last: Option<String>,
+}
+
+impl Range {
+    fn holds(&self, version: &str) -> bool {
+        !newer(&self.introduced, version)
+            && self
+                .fixed
+                .as_ref()
+                .is_none_or(|fixed| newer(fixed, version))
+            && self.last.as_ref().is_none_or(|last| !newer(version, last))
+    }
+}
+
+/// An advisory, as far as its versions go.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Advisory {
+    pub id: String,
+    /// The product, as `product` spells it.
+    product: String,
+    ranges: Vec<Range>,
+}
+
+/// The advisories in a file, and how many entries in it are not about a program Pitstop lists.
+#[derive(Debug, Default, PartialEq)]
+pub struct Advisories {
+    pub about: Vec<Advisory>,
+    pub skipped: usize,
+}
+
+/// Reads the OSV format (ossf.github.io/osv-schema): one record, a list of them, or
+/// `{"vulns": […]}`. An entry for a package registry (npm, PyPI, crates.io…) is about a library,
+/// not a program of the same name, so only one without an ecosystem or for Homebrew counts.
+pub fn advisories(json: &str) -> Result<Advisories, String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("not JSON: {e}"))?;
+    let records = match (&v, v.get("vulns")) {
+        (serde_json::Value::Array(list), _) => list.clone(),
+        (_, Some(serde_json::Value::Array(list))) => list.clone(),
+        _ => vec![v],
+    };
+    let mut out = Advisories::default();
+    for record in &records {
+        let id = record.get("id").and_then(|x| x.as_str());
+        let affected = record.get("affected").and_then(|x| x.as_array());
+        let (Some(id), Some(affected)) = (id, affected) else {
+            return Err("not in the OSV format: a record needs an id and a list affected".into());
+        };
+        for entry in affected {
+            let text = |key: &str| {
+                entry
+                    .get("package")
+                    .and_then(|p| p.get(key))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+            };
+            let ranges: Vec<Range> = entry
+                .get("ranges")
+                .and_then(|r| r.as_array())
+                .into_iter()
+                .flatten()
+                // Commits say nothing about an installed version.
+                .filter(|r| r.get("type").and_then(|t| t.as_str()) != Some("GIT"))
+                .flat_map(events)
+                .collect();
+            let program = matches!(text("ecosystem"), "" | "Homebrew");
+            if !program || text("name").is_empty() || ranges.is_empty() {
+                out.skipped += 1;
+                continue;
+            }
+            out.about.push(Advisory {
+                id: id.to_string(),
+                product: product(text("name")),
+                ranges,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// OSV's `events`: each `introduced` opens a stretch, `fixed` or `last_affected` ends it.
+fn events(range: &serde_json::Value) -> Vec<Range> {
+    let mut out: Vec<Range> = Vec::new();
+    for event in range
+        .get("events")
+        .and_then(|e| e.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let at = |key: &str| event.get(key).and_then(|x| x.as_str()).map(str::to_string);
+        if let Some(introduced) = at("introduced") {
+            out.push(Range {
+                introduced,
+                ..Range::default()
+            });
+        } else if let Some(open) = out.last_mut() {
+            open.fixed = at("fixed").or(open.fixed.take());
+            open.last = at("last_affected").or(open.last.take());
+        }
+    }
+    out
+}
+
+/// One spelling per product: names are compared without case, and Node.js has several.
+fn product(name: &str) -> String {
+    let name = name.trim().to_lowercase();
+    match name.split('@').next().unwrap_or("") {
+        "node" | "nodejs" | "node.js" => "node.js".to_string(),
+        "python" | "cpython" => "python".to_string(),
+        _ => name,
+    }
+}
+
+/// Writes on each row which advisories hold its installed version, and says how many rows have
+/// a product some advisory is about at all.
+pub fn match_advisories(rows: &mut [Row], known: &[Advisory]) -> usize {
+    let mut about = 0;
+    for row in rows {
+        // An offered update's row is named for the new version, not for what is installed.
+        if row.kind == "system" || row.installed.is_empty() {
+            continue;
+        }
+        let name = product(&row.name);
+        let mut same = known.iter().filter(|a| a.product == name).peekable();
+        if same.peek().is_some() {
+            about += 1;
+        }
+        for advisory in same {
+            let hit = advisory.ranges.iter().any(|r| r.holds(&row.installed));
+            if hit && !row.advisories.contains(&advisory.id) {
+                row.advisories.push(advisory.id.clone());
+            }
+        }
+    }
+    about
 }
 
 /// `latest` is a higher version than `current`: compared number by number, so 1.10 is newer than
@@ -198,7 +400,7 @@ pub fn newer(latest: &str, current: &str) -> bool {
     parts(latest) > parts(current)
 }
 
-/// The rows as a table for a terminal: what is outdated first.
+/// The rows as a table for a terminal: what an advisory is about first, then what is outdated.
 pub fn table(rows: &[Row]) -> String {
     let wide = |f: fn(&Row) -> usize| rows.iter().map(f).max().unwrap_or(0);
     let (name, have) = (
@@ -206,7 +408,7 @@ pub fn table(rows: &[Row]) -> String {
         wide(|r| r.installed.chars().count()),
     );
     let mut order: Vec<&Row> = rows.iter().collect();
-    order.sort_by_key(|r| r.state != State::Outdated);
+    order.sort_by_key(|r| (r.advisories.is_empty(), r.state != State::Outdated));
     order
         .iter()
         .map(|r| {
@@ -214,6 +416,11 @@ pub fn table(rows: &[Row]) -> String {
                 (Some(newest), _) => format!("→ {newest}"),
                 (None, State::NotChecked) => "not checked".to_string(),
                 (None, _) => "current".to_string(),
+            };
+            let what = if r.advisories.is_empty() {
+                what
+            } else {
+                format!("in range of {}; {what}", r.advisories.join(", "))
             };
             format!(
                 "{:7}  {:name$}  {:have$}  {what}\n",

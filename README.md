@@ -21,7 +21,7 @@ app      Xcode                      26.6           not checked
 
 That is a GitHub Actions runner, shortened: it has a dozen copies of Xcode. `pitstop-cli --json` gives the same as JSON: each row with its `kind`, `name`, `installed`, `newest`,
 `state` (`outdated`, `current` or `not_checked`), the `source` that knows the newest version, and the
-command or place that would `update` it.
+command or place that would `update` it, and the `advisories` it is in range of.
 
 ## Install
 
@@ -36,6 +36,28 @@ cargo install --git https://github.com/7ucardie/Pitstop
 | macOS and what macOS is offering | `sw_vers`, and `RecommendedUpdates` in `/Library/Preferences/com.apple.SoftwareUpdate`: what macOS's own last search found | none |
 | Homebrew formulae and casks | `brew outdated --json=v2`, with `HOMEBREW_NO_AUTO_UPDATE` set: Homebrew's index as it is on this Mac, never `brew update` | none |
 | Apps in /Applications, its Utilities and ~/Applications | each `Info.plist`, through `plutil`: the version, and whether an App Store receipt or an update feed says who knows the newest one | none |
+| Node.js and Python, each version installed side by side | the folders nvm, fnm, pyenv, uv and Homebrew make for them. Not yet: python.org's own installer, and folders moved with `NVM_DIR` or `PYENV_ROOT` | none |
+
+
+## Am I in range of this advisory?
+
+A threat bulletin says which versions are affected. Write that down as [OSV](https://ossf.github.io/osv-schema/)
+JSON, or take it from a tool that speaks it, and Pitstop marks what you have:
+
+```
+$ cat node.json
+{"id": "CVE-2026-143945", "affected": [{"package": {"name": "node"},
+  "ranges": [{"type": "SEMVER", "events": [{"introduced": "26.0.0"}, {"fixed": "26.15.1"}]}]}]}
+$ pitstop-cli --ranges node.json
+runtime  Node.js  26.15.0  in range of CVE-2026-143945; not checked
+runtime  Node.js  24.24.0  not checked
+```
+
+One record, a list, or OSV's own `{"vulns": [...]}`. The file is yours: Pitstop fetches none and keeps
+none. An entry with an ecosystem such as npm or PyPI is about a library, and is skipped and counted, since
+the npm package `node` is not Node.js. Names are compared as written (`firefox` with Firefox); a name that
+matches nothing marks nothing, so the last lines say how many rows the file was about. Not in range is not
+the same as safe.
 
 ## What "not checked" means
 

@@ -1,18 +1,21 @@
 //! `pitstop-cli`: what is out of date, as a table or as JSON with `--json`. It only reads, and
 //! only what is already on this Mac.
 
-use pitstop::Row;
+use pitstop::{Installer, Row};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitCode};
 
 const HELP: &str = "pitstop-cli: what on this Mac is out of date?
-Usage: pitstop-cli [--json]
+Usage: pitstop-cli [--json] [--ranges FILE]
   (nothing)        a table: what is outdated first, then what was not checked
   --json           the same as JSON
+  --ranges FILE    also mark what an advisory in FILE is about: OSV-format JSON with the
+                   affected versions, from a threat bulletin or your vulnerability tool
   -h, --help       this help
   -V, --version    the version
 It asks what the Mac already knows: Homebrew's own index (never `brew update`), the updates
-macOS itself has found, and each app's own version. It reaches no network and updates nothing,
+macOS itself has found, each app's own version, and the Node.js and Python versions that nvm,
+fnm, pyenv, uv and Homebrew installed. It reaches no network and updates nothing,
 so an app is listed with who would know its newest version, not with that version.";
 
 fn said(tool: &str, args: &[&str]) -> Option<String> {
@@ -37,17 +40,85 @@ fn apps_in(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let json = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        [] => false,
-        ["--json"] => true,
-        ["-h" | "--help"] => return println!("{HELP}"),
-        ["-V" | "--version"] => return println!("pitstop-cli {}", env!("CARGO_PKG_VERSION")),
-        _ => {
-            eprintln!("{HELP}");
-            std::process::exit(2);
+fn fail(why: &str) -> ExitCode {
+    eprintln!("pitstop-cli: {why}\nTry pitstop-cli --help.");
+    ExitCode::from(2)
+}
+
+/// The names in a folder, sorted; none when it is not there.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut found: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    found.sort();
+    found
+}
+
+/// The Node.js and Python versions installed side by side, by the folders their installers made.
+fn runtimes(home: Option<&Path>) -> Vec<Row> {
+    let mut rows = Vec::new();
+    if let Some(home) = home {
+        for (by, dir) in [
+            (Installer::Nvm, ".nvm/versions/node"),
+            (Installer::Fnm, ".local/share/fnm/node-versions"),
+            (Installer::Pyenv, ".pyenv/versions"),
+            (Installer::Uv, ".local/share/uv/python"),
+        ] {
+            let folders = names_in(&home.join(dir));
+            rows.extend(folders.iter().filter_map(|f| pitstop::runtime(by, f)));
         }
+    }
+    for cellar in ["/opt/homebrew/Cellar", "/usr/local/Cellar"].map(Path::new) {
+        for formula in names_in(cellar) {
+            if formula.starts_with("node") || formula.starts_with("python") {
+                rows.extend(
+                    names_in(&cellar.join(&formula))
+                        .iter()
+                        .filter_map(|version| {
+                            pitstop::runtime(Installer::Homebrew, &format!("{formula}/{version}"))
+                        }),
+                );
+            }
+        }
+    }
+    rows
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (mut json, mut ranges) = (false, None);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--ranges" => match it.next() {
+                Some(file) => ranges = Some(file),
+                None => return fail("--ranges needs a file"),
+            },
+            "-h" | "--help" => {
+                println!("{HELP}");
+                return ExitCode::SUCCESS;
+            }
+            "-V" | "--version" => {
+                println!("pitstop-cli {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+            _ => return fail(&format!("unknown argument {arg}")),
+        }
+    }
+    // Before anything is looked up: a list that cannot be read must not look like a clean result.
+    let known = match ranges.map(|file| {
+        std::fs::read_to_string(file)
+            .map_err(|e| e.to_string())
+            .and_then(|text| pitstop::advisories(&text))
+            .map_err(|e| format!("{file}: {e}"))
+    }) {
+        Some(Err(e)) => return fail(&e),
+        Some(Ok(known)) => Some(known),
+        None => None,
     };
     let mut rows: Vec<Row> = Vec::new();
 
@@ -95,6 +166,12 @@ fn main() {
         rows.extend(row);
     }
 
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    rows.extend(runtimes(home.as_deref()));
+    let about = known
+        .as_ref()
+        .map(|known| pitstop::match_advisories(&mut rows, &known.about));
+
     if json {
         println!(
             "{}",
@@ -102,5 +179,22 @@ fn main() {
         );
     } else {
         print!("{}", pitstop::table(&rows));
+        if let (Some(known), Some(about)) = (&known, about) {
+            let hits = rows.iter().filter(|r| !r.advisories.is_empty()).count();
+            println!(
+                "Advisories about programs: {}; rows they are about: {about}; in range: {hits}.",
+                known.about.len()
+            );
+            if known.skipped > 0 {
+                println!(
+                    "Skipped, about libraries or without versions: {}.",
+                    known.skipped
+                );
+            }
+            println!(
+                "Only what is listed here was compared: not in range is not the same as safe."
+            );
+        }
     }
+    ExitCode::SUCCESS
 }
