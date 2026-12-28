@@ -34,6 +34,8 @@ checks on macOS and Linux and runs the command line once on each.
   it is an http(s) address made of host characters.
 - Versions are compared by `newer`, number by number; a build number is not a version.
 - The `kind` and `state` values are what other tools read from `--json`: add, never rename.
+- `--kev` says which advisories in range are on CISA's KEV list, from a file the user gives. The list has no
+  versions: never mark a row on it alone, and always print the list's own date.
 - No vulnerability database of its own: see docs/DESIGN.md. `--ranges` compares with advisories in a file the
   user gives, in the OSV format, and nothing else. An entry for a package registry is about a library and
   never matches a program of the same name. A file that cannot be read is an error, never an empty result.

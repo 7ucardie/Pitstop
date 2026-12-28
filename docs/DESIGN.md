@@ -74,6 +74,8 @@ Dependency-Track, Grype, OSV. Two directions, neither needing a database of Pits
   does it talk to, does it start by itself. That last step is what a vulnerability list alone cannot
   say.
 
+`--ranges` and `--kev` are the first of the second: advisories and CISA's KEV list, as files.
+
 Matching names is the hard part in both directions (a bundle id is not a CPE), and "no findings" must
 read as "none reported by that tool on that date", never as safe.
 
