@@ -3,6 +3,7 @@
 //! It reaches no network and updates nothing.
 
 use serde::Serialize;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +30,8 @@ pub struct Row {
     pub update: Option<String>,
     /// The ids of the advisories the user gave whose version range holds this version.
     pub advisories: Vec<String>,
+    /// Those of them that the user's KEV list says are being exploited.
+    pub exploited: Vec<String>,
 }
 
 /// `brew outdated --json=v2`: `{"formulae":[{"name","installed_versions":[…],"current_version"}],
@@ -62,6 +65,7 @@ pub fn brew_outdated(json: &str) -> Option<Vec<Row>> {
                 state: State::Outdated,
                 source: "Homebrew's index on this Mac".to_string(),
                 advisories: Vec::new(),
+                exploited: Vec::new(),
             });
         }
     }
@@ -112,6 +116,7 @@ pub fn system(installed: &str, recommended: &[(String, String)]) -> Vec<Row> {
             state: State::Current,
             source: "macOS's last own search for updates".to_string(),
             advisories: Vec::new(),
+            exploited: Vec::new(),
             update: None,
         }];
     }
@@ -130,6 +135,7 @@ pub fn system(installed: &str, recommended: &[(String, String)]) -> Vec<Row> {
             state: State::Outdated,
             source: "macOS's last own search for updates".to_string(),
             advisories: Vec::new(),
+            exploited: Vec::new(),
             update: place.clone(),
         })
         .collect()
@@ -172,6 +178,7 @@ pub fn app(info_json: &str, receipt: bool) -> Option<Row> {
         source,
         update,
         advisories: Vec::new(),
+        exploited: Vec::new(),
     })
 }
 
@@ -235,6 +242,7 @@ pub fn runtime(by: Installer, folder: &str) -> Option<Row> {
         source: format!("nobody was asked; installed by {who}"),
         update: None,
         advisories: Vec::new(),
+        exploited: Vec::new(),
     })
 }
 
@@ -263,6 +271,10 @@ impl Range {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Advisory {
     pub id: String,
+    /// Its other names: an advisory with an id of its own often says here which CVE it is.
+    aliases: Vec<String>,
+    /// Whether the KEV list has it.
+    exploited: bool,
     /// The product, as `product` spells it.
     product: String,
     ranges: Vec<Range>,
@@ -292,6 +304,13 @@ pub fn advisories(json: &str) -> Result<Advisories, String> {
         let (Some(id), Some(affected)) = (id, affected) else {
             return Err("not in the OSV format: a record needs an id and a list affected".into());
         };
+        let aliases: Vec<String> = record
+            .get("aliases")
+            .and_then(|x| x.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect();
         for entry in affected {
             let text = |key: &str| {
                 entry
@@ -316,12 +335,55 @@ pub fn advisories(json: &str) -> Result<Advisories, String> {
             }
             out.about.push(Advisory {
                 id: id.to_string(),
+                aliases: aliases.clone(),
+                exploited: false,
                 product: product(text("name")),
                 ranges,
             });
         }
     }
     Ok(out)
+}
+
+/// CISA's list of vulnerabilities that are known to be exploited (KEV).
+#[derive(Debug, PartialEq)]
+pub struct Kev {
+    /// The day of the list, as it says itself: an old list misses what came after it.
+    pub version: String,
+    cves: BTreeSet<String>,
+}
+
+/// Reads the KEV catalog as CISA publishes it in JSON. It names products and no versions, so it says
+/// nothing about this Mac by itself: only whether an advisory that is in range is being exploited.
+pub fn kev(json: &str) -> Result<Kev, String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("not JSON: {e}"))?;
+    let odd = || "not CISA's KEV catalog: it needs a catalogVersion and vulnerabilities, each with a cveID";
+    let version = v.get("catalogVersion").and_then(|x| x.as_str());
+    let list = v.get("vulnerabilities").and_then(|x| x.as_array());
+    let (Some(version), Some(list)) = (version, list) else {
+        return Err(odd().into());
+    };
+    let cves: BTreeSet<String> = list
+        .iter()
+        .map(|entry| entry.get("cveID")?.as_str().map(str::to_uppercase))
+        .collect::<Option<_>>()
+        .ok_or_else(odd)?;
+    if cves.is_empty() {
+        return Err("a KEV catalog without vulnerabilities".into());
+    }
+    Ok(Kev {
+        version: version.to_string(),
+        cves,
+    })
+}
+
+/// Marks the advisories the KEV list has, by their id or one of their aliases.
+pub fn mark_exploited(known: &mut [Advisory], kev: &Kev) {
+    for advisory in known {
+        advisory.exploited = std::iter::once(&advisory.id)
+            .chain(&advisory.aliases)
+            .any(|id| kev.cves.contains(&id.to_uppercase()));
+    }
 }
 
 /// OSV's `events`: each `introduced` opens a stretch, `fixed` or `last_affected` ends it.
@@ -375,6 +437,9 @@ pub fn match_advisories(rows: &mut [Row], known: &[Advisory]) -> usize {
             let hit = advisory.ranges.iter().any(|r| r.holds(&row.installed));
             if hit && !row.advisories.contains(&advisory.id) {
                 row.advisories.push(advisory.id.clone());
+                if advisory.exploited {
+                    row.exploited.push(advisory.id.clone());
+                }
             }
         }
     }
@@ -400,7 +465,8 @@ pub fn newer(latest: &str, current: &str) -> bool {
     parts(latest) > parts(current)
 }
 
-/// The rows as a table for a terminal: what an advisory is about first, then what is outdated.
+/// The rows as a table for a terminal: what is being exploited first, then what an
+/// advisory is about, then what is outdated.
 pub fn table(rows: &[Row]) -> String {
     let wide = |f: fn(&Row) -> usize| rows.iter().map(f).max().unwrap_or(0);
     let (name, have) = (
@@ -408,7 +474,13 @@ pub fn table(rows: &[Row]) -> String {
         wide(|r| r.installed.chars().count()),
     );
     let mut order: Vec<&Row> = rows.iter().collect();
-    order.sort_by_key(|r| (r.advisories.is_empty(), r.state != State::Outdated));
+    order.sort_by_key(|r| {
+        (
+            r.exploited.is_empty(),
+            r.advisories.is_empty(),
+            r.state != State::Outdated,
+        )
+    });
     order
         .iter()
         .map(|r| {
@@ -420,7 +492,15 @@ pub fn table(rows: &[Row]) -> String {
             let what = if r.advisories.is_empty() {
                 what
             } else {
-                format!("in range of {}; {what}", r.advisories.join(", "))
+                let ids: Vec<String> = r
+                    .advisories
+                    .iter()
+                    .map(|id| match r.exploited.contains(id) {
+                        true => format!("{id} (known exploited)"),
+                        false => id.clone(),
+                    })
+                    .collect();
+                format!("in range of {}; {what}", ids.join(", "))
             };
             format!(
                 "{:7}  {:name$}  {:have$}  {what}\n",

@@ -21,7 +21,8 @@ app      Xcode                      26.6           not checked
 
 That is a GitHub Actions runner, shortened: it has a dozen copies of Xcode. `pitstop-cli --json` gives the same as JSON: each row with its `kind`, `name`, `installed`, `newest`,
 `state` (`outdated`, `current` or `not_checked`), the `source` that knows the newest version, and the
-command or place that would `update` it, and the `advisories` it is in range of.
+command or place that would `update` it, the `advisories` it is in range of, and which of those are
+known to be `exploited`.
 
 ## Install
 
@@ -58,6 +59,26 @@ none. An entry with an ecosystem such as npm or PyPI is about a library, and is 
 the npm package `node` is not Node.js. Names are compared as written (`firefox` with Firefox); a name that
 matches nothing marks nothing, so the last lines say how many rows the file was about. Not in range is not
 the same as safe.
+
+## Is it being exploited?
+
+Most vulnerabilities never are. CISA, the American cyber security agency, keeps a public list of those that
+are: [KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog). Download it, and `--kev` says
+which of the advisories you are in range of are on it, and puts those first:
+
+```
+$ curl -fsSLO https://raw.githubusercontent.com/cisagov/kev-data/main/known_exploited_vulnerabilities.json
+$ cat firefox.json
+{"id": "CVE-2024-9680", "affected": [{"package": {"name": "Firefox"},
+  "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "131.0.2"}]}]}]}
+$ pitstop-cli --ranges firefox.json --kev known_exploited_vulnerabilities.json
+app      Firefox  131.0  in range of CVE-2024-9680 (known exploited); not checked
+```
+
+The list names products and no versions, so alone it says nothing about this Mac: `--kev` needs `--ranges`.
+An advisory is found by its id or its `aliases`. The last lines give the day of the list, since an old one
+misses what came after it, and what is not on it can be exploited too. `curl` makes the request, not
+Pitstop; the list is the same for everyone and says nothing about you.
 
 ## What "not checked" means
 

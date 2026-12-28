@@ -257,3 +257,52 @@ fn advisories_hold_only_the_versions_they_name() {
     assert!(advisories(r#"{"cve":"X"}"#).is_err());
     assert!(advisories("nothing").is_err());
 }
+
+/// Two entries in the shape of CISA's file shortened, with ids of our own.
+const KEV: &str = r#"{"title": "CISA Catalog of Known Exploited Vulnerabilities", "catalogVersion": "2026.10.16",
+  "dateReleased": "2026-10-16T17:00:00.000Z", "count": 2, "vulnerabilities": [
+    {"cveID": "CVE-2026-0001", "vendorProject": "Example", "product": "First", "dateAdded": "2026-10-16",
+     "dueDate": "2026-10-19", "knownRansomwareCampaignUse": "Unknown", "cwes": ["CWE-290"]},
+    {"cveID": "CVE-2026-0002", "vendorProject": "Example", "product": "Second", "cwes": []}]}"#;
+
+#[test]
+fn the_kev_list_marks_only_what_is_in_range() {
+    let json = r#"[
+      {"id": "EX-1", "affected": [{"package": {"name": "node"}, "ranges": [{"events": [{"introduced": "0"}]}]}]},
+      {"id": "GHSA-x", "aliases": ["cve-2026-0001"], "affected": [{"package": {"name": "node"},
+        "ranges": [{"events": [{"introduced": "26.0.0"}, {"fixed": "26.15.1"}]}]}]}
+    ]"#;
+    let mut known = advisories(json).unwrap();
+    let list = kev(KEV).unwrap();
+    assert_eq!(list.version, "2026.10.16");
+    mark_exploited(&mut known.about, &list);
+    let mut rows: Vec<Row> = ["v24.24.0", "v26.15.0"]
+        .into_iter()
+        .map(|folder| runtime(Installer::Nvm, folder).unwrap())
+        .collect();
+    match_advisories(&mut rows, &known.about);
+    // The older one is in range of EX-1 only, which the list does not have.
+    assert_eq!(rows[0].advisories, ["EX-1"]);
+    assert!(rows[0].exploited.is_empty());
+    assert_eq!(rows[1].exploited, ["GHSA-x"]);
+    // What is exploited comes first, and only that advisory is called so.
+    assert!(
+        table(&rows)
+            .lines()
+            .next()
+            .unwrap()
+            .contains("26.15.0  in range of EX-1, GHSA-x (known exploited); not checked")
+    );
+}
+
+#[test]
+fn a_file_that_is_no_kev_list_is_an_error() {
+    for odd in [
+        "nothing",
+        r#"{"id": "CVE-2026-0002"}"#,
+        r#"{"catalogVersion": "2026.10.16", "vulnerabilities": []}"#,
+        r#"{"catalogVersion": "2026.10.16", "vulnerabilities": [{"cve": "CVE-2026-0002"}]}"#,
+    ] {
+        assert!(kev(odd).is_err(), "{odd}");
+    }
+}

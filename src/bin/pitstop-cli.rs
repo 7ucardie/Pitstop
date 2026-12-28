@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const HELP: &str = "pitstop-cli: what on this Mac is out of date?
-Usage: pitstop-cli [--json] [--ranges FILE]
+Usage: pitstop-cli [--json] [--ranges FILE [--kev FILE]]
   (nothing)        a table: what is outdated first, then what was not checked
   --json           the same as JSON
   --ranges FILE    also mark what an advisory in FILE is about: OSV-format JSON with the
                    affected versions, from a threat bulletin or your vulnerability tool
+  --kev FILE       with --ranges: also say which of those are known to be exploited, by the
+                   KEV catalog in FILE: CISA's JSON, which you download yourself
   -h, --help       this help
   -V, --version    the version
 It asks what the Mac already knows: Homebrew's own index (never `brew update`), the updates
@@ -43,6 +45,14 @@ fn apps_in(dir: &Path) -> Vec<PathBuf> {
 fn fail(why: &str) -> ExitCode {
     eprintln!("pitstop-cli: {why}\nTry pitstop-cli --help.");
     ExitCode::from(2)
+}
+
+/// A file the user gave, read by its parser; an error names the file.
+fn read<T>(file: &String, parse: fn(&str) -> Result<T, String>) -> Result<T, String> {
+    std::fs::read_to_string(file)
+        .map_err(|e| e.to_string())
+        .and_then(|text| parse(&text))
+        .map_err(|e| format!("{file}: {e}"))
 }
 
 /// The names in a folder, sorted; none when it is not there.
@@ -89,7 +99,7 @@ fn runtimes(home: Option<&Path>) -> Vec<Row> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mut json, mut ranges) = (false, None);
+    let (mut json, mut ranges, mut kev) = (false, None, None);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -97,6 +107,10 @@ fn main() -> ExitCode {
             "--ranges" => match it.next() {
                 Some(file) => ranges = Some(file),
                 None => return fail("--ranges needs a file"),
+            },
+            "--kev" => match it.next() {
+                Some(file) => kev = Some(file),
+                None => return fail("--kev needs a file"),
             },
             "-h" | "--help" => {
                 println!("{HELP}");
@@ -109,17 +123,26 @@ fn main() -> ExitCode {
             _ => return fail(&format!("unknown argument {arg}")),
         }
     }
+    if kev.is_some() && ranges.is_none() {
+        return fail(
+            "--kev needs --ranges: the KEV list names no versions, so alone it says nothing about this Mac",
+        );
+    }
     // Before anything is looked up: a list that cannot be read must not look like a clean result.
-    let known = match ranges.map(|file| {
-        std::fs::read_to_string(file)
-            .map_err(|e| e.to_string())
-            .and_then(|text| pitstop::advisories(&text))
-            .map_err(|e| format!("{file}: {e}"))
-    }) {
-        Some(Err(e)) => return fail(&e),
-        Some(Ok(known)) => Some(known),
-        None => None,
+    let mut known = match ranges
+        .map(|file| read(file, pitstop::advisories))
+        .transpose()
+    {
+        Ok(known) => known,
+        Err(e) => return fail(&e),
     };
+    let kev = match kev.map(|file| read(file, pitstop::kev)).transpose() {
+        Ok(kev) => kev,
+        Err(e) => return fail(&e),
+    };
+    if let (Some(known), Some(kev)) = (&mut known, &kev) {
+        pitstop::mark_exploited(&mut known.about, kev);
+    }
     let mut rows: Vec<Row> = Vec::new();
 
     let version = said("sw_vers", &["-productVersion"]).unwrap_or_default();
@@ -189,6 +212,13 @@ fn main() -> ExitCode {
                 println!(
                     "Skipped, about libraries or without versions: {}.",
                     known.skipped
+                );
+            }
+            if let Some(kev) = &kev {
+                let hits = rows.iter().filter(|r| !r.exploited.is_empty()).count();
+                println!(
+                    "Known to be exploited, by the KEV list of {}: {hits}. What is not on it can be exploited too.",
+                    kev.version
                 );
             }
             println!(
