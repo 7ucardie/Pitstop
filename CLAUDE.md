@@ -19,6 +19,10 @@ checks on macOS and Linux and runs the command line once on each.
 
 ## Rules
 
+- Code by [ponytail](https://github.com/DietrichGebert/ponytail): the smallest change that fully solves the task.
+  In this order: leave it out, reuse what is here, std or macOS itself, a crate already in Cargo.toml, and only
+  then new code. No new dependency for a few lines, no option or abstraction nobody asked for; deleting beats
+  adding. Never cut checks on input from outside, errors that would lose data, security, accessibility or tests.
 - Pitstop only reads and never updates anything. A row names the command or the place that would.
 - It reaches no network today. When the Check comes: only after the user asks, with the hosts shown
   first, over https, one request per feed, in one module. Asking a vendor's feed tells that vendor the
